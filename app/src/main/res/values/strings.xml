@@ -244,6 +244,14 @@
     <string name="adddlg_importing">正在导入…</string>
     <string name="adddlg_cancel">取消</string>
     <string name="adddlg_import">导入</string>
+    <string name="adddlg_scan">扫码</string>
+    <string name="scan_hint">将二维码对准框内,自动识别</string>
+    <string name="scan_close">关闭</string>
+    <string name="scan_permission_title">需要相机权限</string>
+    <string name="scan_permission_body">扫描二维码需要使用相机</string>
+    <string name="scan_permission_grant">授权</string>
+    <string name="scan_permission_settings">去设置</string>
+    <string name="scan_camera_error">无法打开相机</string>
     <string name="conn_active_count">活跃 %1$d</string>
     <string name="conn_close_all">全部断开</string>
     <string name="conn_search_hint">搜索域名 / 规则</string>

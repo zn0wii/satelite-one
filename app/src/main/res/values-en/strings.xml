@@ -244,6 +244,14 @@
     <string name="adddlg_importing">Importing…</string>
     <string name="adddlg_cancel">Cancel</string>
     <string name="adddlg_import">Import</string>
+    <string name="adddlg_scan">Scan</string>
+    <string name="scan_hint">Line up the QR code inside the frame</string>
+    <string name="scan_close">Close</string>
+    <string name="scan_permission_title">Camera access needed</string>
+    <string name="scan_permission_body">Scanning a QR code requires the camera</string>
+    <string name="scan_permission_grant">Allow</string>
+    <string name="scan_permission_settings">Open settings</string>
+    <string name="scan_camera_error">Couldn\'t open the camera</string>
     <string name="conn_active_count">Active %1$d</string>
     <string name="conn_close_all">Close all</string>
     <string name="conn_search_hint">Search domains / rules</string>

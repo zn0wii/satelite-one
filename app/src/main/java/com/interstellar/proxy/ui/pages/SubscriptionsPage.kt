@@ -1,5 +1,6 @@
 package com.interstellar.proxy.ui.pages
 
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -51,7 +52,10 @@ import com.interstellar.proxy.R
 import com.interstellar.proxy.data.Settings
 import com.interstellar.proxy.data.SubscriptionRepository
 import com.interstellar.proxy.data.UpdateWorker
+import com.interstellar.proxy.data.subscription.SubscriptionQr
 import com.interstellar.proxy.ui.AppViewModel
+import com.interstellar.proxy.ui.scan.ScanOutcome
+import com.interstellar.proxy.ui.scan.ScanQrContract
 import com.interstellar.proxy.ui.components.IosCard
 import com.interstellar.proxy.ui.components.IosSectionFooter
 import com.interstellar.proxy.ui.components.IosSectionLabel
@@ -80,6 +84,34 @@ fun SubscriptionsPage(viewModel: AppViewModel) {
     var deleteTarget by remember { mutableStateOf<SubscriptionRepository.Subscription?>(null) }
     var autoUpdate by remember { mutableStateOf(Settings.autoUpdateEnabled) }
     var interval by remember { mutableStateOf(Settings.autoUpdateIntervalHours) }
+    // last scanned QR payload — kept in the dialog's fields for a manual retry
+    var scanned by remember { mutableStateOf<SubscriptionQr.Draft?>(null) }
+    var scanError by remember { mutableStateOf<String?>(null) }
+    val scanLauncher = rememberLauncherForActivityResult(ScanQrContract()) { outcome ->
+        when (outcome) {
+            is ScanOutcome.Scanned -> when (val draft = SubscriptionQr.classify(outcome.text)) {
+                is SubscriptionQr.Draft.Url -> {
+                    scanned = draft
+                    viewModel.addSubscriptionFromUrl(draft.name.orEmpty(), draft.url, announce = true)
+                }
+                // share links / config text import as a local subscription
+                is SubscriptionQr.Draft.Text -> {
+                    scanned = draft
+                    viewModel.addSubscriptionFromText("", draft.text, announce = true)
+                }
+                // the scanner never hands back a blank payload
+                null -> Unit
+            }
+            is ScanOutcome.Failed -> scanError = outcome.message
+            ScanOutcome.Cancelled -> Unit
+        }
+    }
+    fun closeAddDialog() {
+        showAdd = false
+        scanned = null
+        scanError = null
+        viewModel.clearAddSubError()
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         PullToRefreshBox(
@@ -275,14 +307,20 @@ fun SubscriptionsPage(viewModel: AppViewModel) {
         val countAtOpen = remember { viewModel.subscriptions.value.size }
         androidx.compose.runtime.LaunchedEffect(adding) {
             if (!adding && viewModel.subscriptions.value.size > countAtOpen) {
-                showAdd = false
+                closeAddDialog()
             }
         }
         AddSubscriptionDialog(
             loading = adding,
             onCancel = { viewModel.cancelAddSubscription() },
-            error = addError,
-            onDismiss = { showAdd = false },
+            // a scan that could not even start reports here too
+            error = addError ?: scanError,
+            onDismiss = { closeAddDialog() },
+            onScan = {
+                scanError = null
+                scanLauncher.launch(Unit)
+            },
+            prefill = scanned,
             onAddUrl = { name, url ->
                 viewModel.addSubscriptionFromUrl(name, url)
             },

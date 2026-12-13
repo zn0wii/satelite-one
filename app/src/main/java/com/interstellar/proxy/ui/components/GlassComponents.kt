@@ -313,9 +313,10 @@ fun TrafficSparkline(
 
 /**
  * Floating glass dock (satelite's capsule navbar, bottom-docked for phones):
- * a frosted thumb that slides between icon+label items.
+ * a frosted thumb that slides between icon-only items.
  */
 data class DockItem(
+    /** Not rendered — the label only feeds the icon's contentDescription. */
     val label: String,
     val icon: androidx.compose.ui.graphics.vector.ImageVector,
     val iconSelected: androidx.compose.ui.graphics.vector.ImageVector,
@@ -334,7 +335,7 @@ fun GlassDock(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 8.dp)
-            .height(64.dp)
+            .height(56.dp)
             .clip(RoundedCornerShape(50))
             .glassSurface(50.dp, light, colors.panelTop, colors.panelBottom, colors.border),
     ) {
@@ -365,9 +366,8 @@ fun GlassDock(
                     animationSpec = tween(Motion.DURATION_MEDIUM, easing = Motion.Ease),
                     label = "dockFg",
                 )
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = androidx.compose.foundation.layout.Arrangement.Center,
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
@@ -380,15 +380,7 @@ fun GlassDock(
                         imageVector = if (isSelected) item.iconSelected else item.icon,
                         contentDescription = item.label,
                         tint = fg,
-                        modifier = Modifier.size(21.dp),
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        item.label,
-                        color = fg,
-                        fontSize = 10.sp,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1,
+                        modifier = Modifier.size(24.dp),
                     )
                 }
             }

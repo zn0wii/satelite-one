@@ -419,6 +419,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _message.value = str(com.interstellar.proxy.R.string.vm_import_cancelled)
     }
 
+    /** Drops the last import failure, so a reopened add dialog starts clean. */
+    fun clearAddSubError() {
+        _addSubError.value = null
+    }
+
     /** True while any subscription refresh triggered by pull-to-refresh runs. */
     private val _refreshing = MutableStateFlow(false)
     val refreshing: StateFlow<Boolean> = _refreshing
@@ -1667,7 +1672,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addSubscriptionFromUrl(name: String, url: String) {
+    fun addSubscriptionFromUrl(name: String, url: String, announce: Boolean = false) {
         addSubJob = viewModelScope.launch(Dispatchers.IO) {
             _busy.value = true
             _addingSub.value = true
@@ -1679,6 +1684,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     url,
                     result.body,
                     result,
+                    announce,
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -1694,23 +1700,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addSubscriptionFromText(name: String, text: String) {
+    fun addSubscriptionFromText(name: String, text: String, announce: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
             _addingSub.value = true
             _addSubError.value = null
             try {
-                importContent(name.ifBlank { str(com.interstellar.proxy.R.string.vm_local_subscription) }, null, text, null)
+                importContent(
+                    name.ifBlank { str(com.interstellar.proxy.R.string.vm_local_subscription) },
+                    null,
+                    text,
+                    null,
+                    announce,
+                )
             } finally {
                 _addingSub.value = false
             }
         }
     }
 
+    /**
+     * @param announce also raise the page toast on success — for imports the
+     * user did not type in (QR scan), where the dialog closes on its own and
+     * the new card lands at the end of the list, possibly off-screen.
+     */
     private fun importContent(
         name: String,
         url: String?,
         body: String,
         traffic: SubscriptionFetcher.FetchResult?,
+        announce: Boolean = false,
     ) {
         // stamp the subscription id on nodes up front so mix source labels work
         val subId = SubscriptionRepository.newSubscriptionId()
@@ -1736,7 +1754,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // NOT auto-checked into the mix pool: the user ticks it in the
                 // subscription list (toggleMixSubscription → applyPoolChange
                 // regenerates and the node list syncs from the state flow)
-                _message.value = str(com.interstellar.proxy.R.string.vm_imported_nodes, parsed.nodes.size)
+                val imported = str(com.interstellar.proxy.R.string.vm_imported_nodes, parsed.nodes.size)
+                _message.value = imported
+                if (announce) showToast(imported, UiToast.Kind.Success)
             }
 
             SubscriptionParser.Result.Empty -> {
@@ -1752,11 +1772,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             configFormat = format,
                         ),
                     )
-                    _message.value = str(
+                    val imported = str(
                         com.interstellar.proxy.R.string.vm_imported_raw,
                         name,
                         com.interstellar.proxy.data.subscription.RawConfigFormat.from(format)?.label ?: "",
                     )
+                    _message.value = imported
+                    if (announce) showToast(imported, UiToast.Kind.Success)
                 } else {
                     SubscriptionRepository.rawFileOf(subId).delete()
                     _message.value = str(com.interstellar.proxy.R.string.vm_unrecognized_content)

@@ -6,4 +6,12 @@
         <item name="android:navigationBarColor">#F2F2F7</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
+
+    <!-- QR scanner: black from the first frame, so no light flash precedes the camera -->
+    <style name="Theme.Interstellar.Scanner" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
 </resources>

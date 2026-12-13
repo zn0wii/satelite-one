@@ -11,6 +11,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -28,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.interstellar.proxy.R
+import com.interstellar.proxy.data.subscription.SubscriptionQr
 import com.interstellar.proxy.ui.theme.LocalInterstellarColors
 
 @Composable
@@ -38,12 +42,18 @@ fun AddSubscriptionDialog(
     loading: Boolean = false,
     onCancel: () -> Unit = {},
     error: String? = null,
+    /** Opens the QR scanner; covers both tabs — the payload is routed by its type. */
+    onScan: () -> Unit = {},
+    /** The last scanned payload, filled into its tab; the import itself is the caller's. */
+    prefill: SubscriptionQr.Draft? = null,
 ) {
     val colors = LocalInterstellarColors.current
-    var name by remember { mutableStateOf("") }
-    var url by remember { mutableStateOf("") }
-    var text by remember { mutableStateOf("") }
-    var mode by remember { mutableStateOf("url") } // url | text
+    var name by remember(prefill) { mutableStateOf((prefill as? SubscriptionQr.Draft.Url)?.name.orEmpty()) }
+    var url by remember(prefill) { mutableStateOf((prefill as? SubscriptionQr.Draft.Url)?.url.orEmpty()) }
+    var text by remember(prefill) { mutableStateOf((prefill as? SubscriptionQr.Draft.Text)?.text.orEmpty()) }
+    var mode by remember(prefill) {
+        mutableStateOf(if (prefill is SubscriptionQr.Draft.Text) "text" else "url") // url | text
+    }
 
     Dialog(onDismissRequest = { if (!loading) onDismiss() }) {
         Column(
@@ -52,12 +62,16 @@ fun AddSubscriptionDialog(
                 .background(colors.panelSolid)
                 .padding(18.dp),
         ) {
-            Text(
-                stringResource(R.string.adddlg_title),
-                color = colors.text,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    stringResource(R.string.adddlg_title),
+                    color = colors.text,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+                ScanChip(enabled = !loading, onClick = onScan)
+            }
 
             Spacer(Modifier.height(14.dp))
 
@@ -176,6 +190,33 @@ fun AddSubscriptionDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ScanChip(enabled: Boolean, onClick: () -> Unit) {
+    val colors = LocalInterstellarColors.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(colors.bgDeep)
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Icon(
+            imageVector = Icons.Outlined.QrCodeScanner,
+            contentDescription = null,
+            tint = colors.accent,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            stringResource(R.string.adddlg_scan),
+            color = colors.accent,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+        )
     }
 }
 
