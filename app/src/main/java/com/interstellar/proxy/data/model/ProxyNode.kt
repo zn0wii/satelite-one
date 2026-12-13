@@ -69,7 +69,22 @@ data class ProxyNode(
 
     // original subscription id this node came from
     val subscriptionId: String? = null,
+
+    /**
+     * How the source subscription says to resolve [server] — its
+     * `dns.proxy-server-nameserver(-policy)` / `hosts` declarations, folded
+     * in by the clash parser (see [ServerDns]). Null (every other source)
+     * resolves through the app's own DNS settings.
+     */
+    val serverDns: ServerDns? = null,
 ) {
+    /**
+     * The subscription-declared resolvers for this node's server address —
+     * null when the subscription declared none, or when [server] is an IP
+     * literal (nothing to resolve).
+     */
+    fun serverDnsHint(): ServerDns? = serverDns?.takeIf { !isIpLiteral(server) }
+
     /**
      * Compact protocol line for node cards, e.g. "vless·grpc·tls",
      * "trojan·ws·tls", "hysteria2·obfs".

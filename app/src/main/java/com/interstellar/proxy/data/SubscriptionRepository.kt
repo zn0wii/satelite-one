@@ -3,6 +3,7 @@ package com.interstellar.proxy.data
 import com.interstellar.proxy.InterstellarApplication
 import com.interstellar.proxy.data.config.ConfigBuilder
 import com.interstellar.proxy.data.model.ProxyNode
+import com.interstellar.proxy.data.subscription.ServerDnsDoc
 import io.nekohasekai.libbox.Libbox
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -99,7 +100,43 @@ object SubscriptionRepository {
             val pruned = mixIds.filterTo(mutableSetOf()) { id -> list.any { it.id == id } }
             if (pruned.size != mixIds.size) Settings.mixSubscriptionIds = pruned
         }
+        if (backfillServerDns(list)) {
+            // `subscriptions` is not assigned yet — persist the list directly
+            runCatching { indexFile.writeText(json.encodeToString(list)) }
+        }
         return list
+    }
+
+    /**
+     * Nodes stored before the clash parser read a subscription's proxy-server
+     * resolvers (`dns.proxy-server-nameserver(-policy)` / `hosts`) get them
+     * backfilled from the subscription's retained raw document — without it
+     * every node of a private-domain airport stayed dead (NXDOMAIN at dial
+     * time, "timeout" on every latency test) until its next refresh. Runs
+     * once; subscriptions without a retained body wait for their next refresh.
+     * Returns whether any node changed.
+     */
+    private fun backfillServerDns(list: MutableList<Subscription>): Boolean {
+        if (Settings.serverDnsBackfilled) return false
+        Settings.serverDnsBackfilled = true
+        var folded = 0
+        for (i in list.indices) {
+            val sub = list[i]
+            // Only Clash documents declare proxy-server resolvers.
+            if (sub.configFormat != com.interstellar.proxy.data.subscription.RawConfigFormat.CLASH.wire) continue
+            val doc = runCatching {
+                val file = rawFileOf(sub.id)
+                if (file.isFile) ServerDnsDoc.extract(file.readText()) else null
+            }.getOrNull() ?: continue
+            val nodes = doc.apply(sub.nodes)
+            if (nodes == sub.nodes) continue
+            folded += nodes.zip(sub.nodes).count { (after, before) -> after.serverDns != before.serverDns }
+            list[i] = sub.copy(nodes = nodes)
+        }
+        if (folded > 0) {
+            com.interstellar.proxy.core.AppLog.log("repo", "订阅解析器回填: $folded 个节点已带上订阅声明的服务器解析器")
+        }
+        return folded > 0
     }
 
     @Synchronized
@@ -234,6 +271,10 @@ object SubscriptionRepository {
             selectedTag = ConfigBuilder.AUTO_TAG
             Settings.selectedOutboundTag = ConfigBuilder.AUTO_TAG
         }
+        val coreKind = Settings.coreKind
+        // the probe lane's port must not collide with a listener this config opens
+        val mixedPort = ConfigBuilder.BuildOptions().mixedPort
+        val apiPort = com.interstellar.proxy.core.MihomoCore.API_PORT
         val opts = ConfigBuilder.BuildOptions(
             mode = Settings.outboundMode,
             bypassLan = Settings.bypassLanEnabled,
@@ -242,6 +283,8 @@ object SubscriptionRepository {
             fallbackDirect = Settings.fallbackDirectEnabled,
             adBlock = Settings.adBlockEnabled,
             selectedNodeTag = selectedTag,
+            mixedPort = mixedPort,
+            apiPort = apiPort,
             apiSecret = Settings.apiSecret,
             customRules = CustomRulesStore.rules.toList(),
             dnsOverrides = DnsOverridesStore.enabled(),
@@ -250,8 +293,14 @@ object SubscriptionRepository {
             regionGroupsEnabled = regionGroups,
             includeTun = includeTun,
             simpleRules = com.interstellar.proxy.data.SimpleRulesStore.enabled(),
+            // The probe lane is allocated per config generation — a fresh port
+            // and secret each time, so a lane of a previous config is never used.
+            probe = if (coreKind == com.interstellar.proxy.core.CoreKind.SINGBOX) {
+                com.interstellar.proxy.data.config.ProbeLane.allocate(mixedPort, apiPort)
+            } else {
+                null
+            },
         )
-        val coreKind = Settings.coreKind
         val content =
             if (coreKind == com.interstellar.proxy.core.CoreKind.MIHOMO) {
                 com.interstellar.proxy.data.config.MihomoConfigBuilder.build(nodes, opts)

@@ -1,12 +1,16 @@
 package com.interstellar.proxy.data.config
 
+import com.interstellar.proxy.data.model.DnsOverrideEntry
 import com.interstellar.proxy.data.model.NodeType
 import com.interstellar.proxy.data.model.ProxyNode
+import com.interstellar.proxy.data.model.ServerDns
 import com.interstellar.proxy.data.subscription.YamlToJson
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Test
 
 /**
@@ -112,5 +116,58 @@ class MihomoConfigBuilderTest {
         check(rule.last() == "MATCH,DIRECT") { "final rule: ${rule.last()}" }
         val global = rulesOf(options.copy(mode = ConfigBuilder.OutboundMode.GLOBAL, fallbackDirect = true))
         check(global.last() == "MATCH,手动选择") { "global ignores the fallback: ${global.last()}" }
+    }
+
+    // ---- subscription-declared node-server resolvers ----
+
+    private fun hinted(
+        server: String,
+        resolvers: List<String> = listOf("tcp://192.0.2.10:39321"),
+        host: String? = null,
+    ) = ProxyNode(
+        id = server, name = "🚀 $server", type = NodeType.TROJAN, server = server, port = 443,
+        password = "p", tls = true, serverDns = ServerDns.of(resolvers, host)!!,
+    )
+
+    private fun docOf(opts: ConfigBuilder.BuildOptions, vararg extra: ProxyNode): JsonObject =
+        YamlToJson.convert(MihomoConfigBuilder.build(nodes + extra, opts))!!.jsonObject
+
+    @Test
+    fun `delay tests report the second request of a connection`() {
+        // what Clash clients show — mihomo's own `unified-delay`
+        check(docOf(options)["unified-delay"]!!.jsonPrimitive.content == "true")
+    }
+
+    @Test
+    fun `server resolvers go into the nameserver policy and pins into the top-level hosts`() {
+        val doc = docOf(options, hinted("edge.node"), hinted("pinned.node", host = "192.0.2.11"))
+        val dns = doc["dns"]!!.jsonObject
+        check(dns["proxy-server-nameserver-policy"]!!.jsonObject["edge.node"]!!.jsonArray.map { it.jsonPrimitive.content } == listOf("tcp://192.0.2.10:39321"))
+        // every other node server keeps the app's list
+        check(dns["proxy-server-nameserver"]!!.jsonArray.map { it.jsonPrimitive.content } == listOf("223.5.5.5", "119.29.29.29"))
+        // top-level hosts — mihomo v1.19 silently ignores `dns.hosts`
+        check(doc["hosts"]!!.jsonObject == buildJsonObject { put("pinned.node", "192.0.2.11") })
+        check("hosts" !in dns)
+    }
+
+    @Test
+    fun `user overrides land in the top-level hosts and win over a pinned address`() {
+        val doc = docOf(
+            options.copy(dnsOverrides = listOf(DnsOverrideEntry(id = "u", domains = "pinned.node, mine.example", ip = "10.9.9.9"))),
+            hinted("pinned.node", host = "192.0.2.11"),
+        )
+        check(
+            doc["hosts"]!!.jsonObject == buildJsonObject {
+                put("pinned.node", "10.9.9.9")
+                put("mine.example", "10.9.9.9")
+            },
+        ) { "${doc["hosts"]}" }
+        check("hosts" !in doc["dns"]!!.jsonObject)
+    }
+
+    @Test
+    fun `nodes without a declared resolver add neither`() {
+        val doc = docOf(options)
+        check("hosts" !in doc && "proxy-server-nameserver-policy" !in doc["dns"]!!.jsonObject)
     }
 }

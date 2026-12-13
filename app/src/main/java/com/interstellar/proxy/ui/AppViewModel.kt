@@ -16,6 +16,7 @@ import com.interstellar.proxy.data.DnsOverridesStore
 import com.interstellar.proxy.data.Settings
 import com.interstellar.proxy.data.SubscriptionRepository
 import com.interstellar.proxy.data.config.ConfigBuilder
+import com.interstellar.proxy.data.config.ProbeLane
 import com.interstellar.proxy.data.model.CustomRouteRule
 import com.interstellar.proxy.data.model.DnsOverrideEntry
 import com.interstellar.proxy.data.net.SubscriptionFetcher
@@ -29,6 +30,7 @@ import com.interstellar.proxy.core.CoreGroupItem
 import com.interstellar.proxy.core.CoreKind
 import com.interstellar.proxy.core.DirectPing
 import com.interstellar.proxy.core.MihomoCore
+import com.interstellar.proxy.core.UnifiedDelay
 import com.interstellar.proxy.utils.CommandClient
 import com.interstellar.proxy.utils.CommandTarget
 import kotlinx.coroutines.Dispatchers
@@ -235,6 +237,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /** sing-box's per-node url-test HTTP timeout (constant.TCPTimeout, hardcoded in the kernel). */
     private val PER_NODE_TEST_TIMEOUT_MS = 15_000L
 
+    /** One budget for the two requests of a lane probe (matches the REST delay API's 5s). */
+    private val PROBE_TIMEOUT_MS = 5_000L
+
     private val _subscriptions =
         MutableStateFlow(SubscriptionRepository.subscriptions.toList())
     val subscriptions: StateFlow<List<SubscriptionRepository.Subscription>> = _subscriptions
@@ -327,20 +332,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return _groups.value.find { it.tag == GROUP_TAG }?.selected?.takeIf { it.isNotBlank() }
     }
 
-    /** sing-box/mihomo: one REST batch (libbox command fallback); Xray has no API → null. */
+    /** sing-box/mihomo: unified per-node probes (lane) or one REST batch; Xray has no API → null. */
     private suspend fun requestKernelGroupDelays(): Map<String, Int>? {
         return when (Settings.coreKind) {
             CoreKind.SINGBOX -> {
-                // REST batch first — one bounded call; the libbox command +
-                // stream settle stays as fallback
-                val result = clashApi.groupDelay(ConfigBuilder.AUTO_TAG)
-                if (result != null) {
-                    applyDelays(result)
-                    _delays.value
-                } else if (runKernelUrlTest(manual = false)) {
+                // The generated config's lane: unified per-node probes on the
+                // same footing as the manual test. A raw config has no lane —
+                // REST batch first (one bounded call), then the libbox command
+                // + stream settle as fallback.
+                val mode = unifiedMode()
+                val members = if (mode is UnifiedDelay.Mode.Lane) restTestMembers(ConfigBuilder.AUTO_TAG) else null
+                if (mode is UnifiedDelay.Mode.Lane && members != null) {
+                    val measured = java.util.concurrent.ConcurrentHashMap<String, Int>()
+                    probeTags(members, mode) { tag, delayMs -> delayMs?.let { measured[tag] = it } }
+                    applyDelays(measured)
                     _delays.value
                 } else {
-                    null
+                    val result = clashApi.groupDelay(ConfigBuilder.AUTO_TAG)
+                    if (result != null) {
+                        applyDelays(result)
+                        _delays.value
+                    } else if (runKernelUrlTest(manual = false)) {
+                        _delays.value
+                    } else {
+                        null
+                    }
                 }
             }
 
@@ -676,8 +692,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         clashApi.connections()?.let { conn ->
-            (conn["connections"] as? kotlinx.serialization.json.JsonArray)?.let {
-                _mihomoConnectionCount.value = it.size
+            (conn["connections"] as? kotlinx.serialization.json.JsonArray)?.let { entries ->
+                // the app's own latency probes are not user connections
+                _mihomoConnectionCount.value = entries.count { entry ->
+                    (entry as? kotlinx.serialization.json.JsonObject)?.let(com.interstellar.proxy.core.ProbeTraffic::isProbe) != true
+                }
             }
             val down = conn["downloadTotal"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@let
             val up = conn["uploadTotal"]?.jsonPrimitive?.content?.toLongOrNull() ?: return@let
@@ -1330,31 +1349,76 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * Per-node /proxies/{name}/delay probes in waves of 12: the kernel's
-     * own batch endpoint launches every member simultaneously and the
-     * thundering herd inflates each measurement (a 100ms node reads
-     * 700ms); bounded waves keep the numbers honest and each result
-     * streams into [delays] the moment it lands.
+     * Per-node probes in waves of 12: the kernel's own batch endpoint
+     * launches every member simultaneously and the thundering herd inflates
+     * each measurement (a 100ms node reads 700ms); bounded waves keep the
+     * numbers honest and each result streams into [delays] the moment it
+     * lands. Each number is a unified delay (see [unifiedDelay]).
      */
     private suspend fun restUrlTestPerNode(tags: List<String>) {
         val total = tags.size
         val done = java.util.concurrent.atomic.AtomicInteger()
+        val mode = unifiedMode()
+        probeTags(tags, mode) { tag, delayMs ->
+            delaysMutex.withLock {
+                _delays.value = _delays.value.toMutableMap().also { map ->
+                    map[tag] = delayMs ?: TIMEOUT_DELAY
+                }
+            }
+            _testProgress.value = done.incrementAndGet() to total
+        }
+    }
+
+    private suspend fun probeTags(
+        tags: List<String>,
+        mode: UnifiedDelay.Mode,
+        onResult: suspend (tag: String, delayMs: Int?) -> Unit,
+    ) {
         val semaphore = kotlinx.coroutines.sync.Semaphore(12)
         kotlinx.coroutines.coroutineScope {
             tags.forEach { tag ->
                 launch {
-                    semaphore.withPermit {
-                        val delayMs = clashApi.proxyDelay(tag)
-                        delaysMutex.withLock {
-                            _delays.value = _delays.value.toMutableMap().also { map ->
-                                map[tag] = delayMs ?: TIMEOUT_DELAY
-                            }
-                        }
-                        _testProgress.value = done.incrementAndGet() to total
-                    }
+                    semaphore.withPermit { onResult(tag, unifiedDelay(tag, mode)) }
                 }
             }
         }
+    }
+
+    /**
+     * How the running core yields a unified number — the number Clash clients
+     * show, i.e. the warm request over an established connection rather than
+     * a cold one — read off the active config. Per run: every regeneration
+     * allocates a fresh probe lane.
+     */
+    private fun unifiedMode(): UnifiedDelay.Mode {
+        val active = ConfigStore.readActiveConfig()
+        return when (Settings.coreKind) {
+            // a raw config carries no lane
+            CoreKind.SINGBOX ->
+                ProbeLane.ofConfig(active)?.let(UnifiedDelay.Mode::Lane) ?: UnifiedDelay.Mode.TwoCall
+
+            // the generated config sets `unified-delay`; a raw profile's footing is unknown
+            CoreKind.MIHOMO ->
+                if (UnifiedDelay.mihomoReportsUnifiedDelay(active)) UnifiedDelay.Mode.Core else UnifiedDelay.Mode.TwoCall
+
+            CoreKind.XRAY -> UnifiedDelay.Mode.TwoCall
+        }
+    }
+
+    /** One node's delay the way Clash clients report it; null = the node failed. */
+    private suspend fun unifiedDelay(tag: String, mode: UnifiedDelay.Mode): Int? = when (mode) {
+        is UnifiedDelay.Mode.Lane -> when (val outcome = UnifiedDelay.measure(mode.lane, tag, UnifiedDelay.TEST_URL, PROBE_TIMEOUT_MS)) {
+            is UnifiedDelay.Outcome.Measured -> outcome.millis
+            // the running core doesn't have this lane (config regenerated
+            // ahead of its reload): the kernel's delay API still answers
+            is UnifiedDelay.Outcome.LaneUnavailable -> clashApi.proxyDelay(tag)
+            is UnifiedDelay.Outcome.NodeFailed -> null
+        }
+
+        UnifiedDelay.Mode.Core -> clashApi.proxyDelay(tag)
+
+        // two URL tests, the second preferred: the first warms the connection
+        UnifiedDelay.Mode.TwoCall -> clashApi.proxyDelay(tag).let { clashApi.proxyDelay(tag) ?: it }
     }
 
     /**
@@ -1569,7 +1633,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         launch {
                             semaphore.withPermit {
                                 val outcome = runCatching {
-                                    DirectPing.tcpConnect(node.server, node.port, 3000)
+                                    DirectPing.tcpConnect(node.server, node.port, 3000, node.serverDns)
                                 }
                                 val value = when {
                                     outcome.exceptionOrNull() != null -> TIMEOUT_DELAY

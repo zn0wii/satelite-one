@@ -64,6 +64,7 @@ object XrayConfigBuilder {
 
         val tags = ConfigBuilder.tagsFor(usable)
         val nodeOutbounds = usable.zip(tags).mapNotNull { (node, tag) -> nodeToOutbound(node, NODE_PREFIX + tag) }
+        val serverDns = ServerDnsWire.xray(usable)
 
         // selection: a supported leaf is baked in as "proxy"; auto / unsupported
         // leaf degrades to the leastPing balancer over every node
@@ -84,7 +85,17 @@ object XrayConfigBuilder {
         )
         val root = JSONObject()
         root.put("log", JSONObject().put("loglevel", "warning"))
-        root.put("dns", buildDns(usable, options))
+        root.put("dns", buildDns(usable, options, serverDns))
+        // Resolver traffic of the nodes' own servers egresses direct (it
+        // bootstraps the nodes), ahead of every other rule.
+        val hasServerDns = serverDns.servers.isNotEmpty()
+        if (hasServerDns) {
+            rules.put(
+                JSONObject().put("type", "field")
+                    .put("inboundTag", JSONArray(listOf(ServerDnsWire.XRAY_DIRECT_DNS_TAG)))
+                    .put("outboundTag", "direct"),
+            )
+        }
         root.put(
             "inbounds",
             JSONArray().put(
@@ -141,6 +152,13 @@ object XrayConfigBuilder {
                 buildRules(usable, tags, options, useBalancer).forEach(rules::put)
             }
         }
+        // The direct-dns routing rule needs a `direct` outbound; global mode
+        // with a pinned node has none. Appended, never first — Xray's default
+        // outbound is outbounds[0].
+        val hasDirect = (0 until outbounds.length()).any {
+            outbounds.optJSONObject(it)?.optString("tag") == "direct"
+        }
+        if (hasServerDns && !hasDirect) outbounds.put(freedomOutbound())
         // never first — Xray's default outbound is outbounds[0]
         outbounds.put(JSONObject().put("tag", "dns-out").put("protocol", "dns"))
 
@@ -181,33 +199,43 @@ object XrayConfigBuilder {
      * Tunnel port-53 traffic is hijacked into this module (dns-out rule), so
      * resolution never depends on UDP relay through the node.
      */
-    private fun buildDns(nodes: List<ProxyNode>, options: ConfigBuilder.BuildOptions): JSONObject {
+    private fun buildDns(
+        nodes: List<ProxyNode>,
+        options: ConfigBuilder.BuildOptions,
+        serverDns: ServerDnsWire.Xray,
+    ): JSONObject {
+        // A server the subscription declares its own resolvers for is answered
+        // by its dedicated entries below — it stays off the generic list, which
+        // would otherwise claim the name as well.
         val directDomains = mutableListOf("geosite:cn")
-        nodes.mapTo(directDomains) { "domain:" + it.server.trim().removeSuffix(".") }
+        nodes.filter { it.serverDnsHint() == null }
+            .mapTo(directDomains) { "domain:" + it.server.trim().removeSuffix(".") }
+        val servers = JSONArray()
+            .put(
+                JSONObject()
+                    .put("address", "https://1.1.1.1/dns-query")
+                    .put("skipFallback", true),
+            )
+            .put(
+                JSONObject()
+                    .put("address", "223.5.5.5")
+                    .put("domains", JSONArray(directDomains))
+                    .put("skipFallback", true),
+            )
+        serverDns.servers.forEach(servers::put)
         val dns = JSONObject()
             .put("queryStrategy", "UseIPv4")
-            .put(
-                "servers",
-                JSONArray()
-                    .put(
-                        JSONObject()
-                            .put("address", "https://1.1.1.1/dns-query")
-                            .put("skipFallback", true),
-                    )
-                    .put(
-                        JSONObject()
-                            .put("address", "223.5.5.5")
-                            .put("domains", JSONArray(directDomains))
-                            .put("skipFallback", true),
-                    ),
-            )
-        if (options.dnsOverrides.isNotEmpty()) {
-            val hosts = JSONObject()
-            for (entry in options.dnsOverrides) {
-                for (domain in entry.parsedDomains()) hosts.put(domain, entry.ip)
-            }
-            dns.put("hosts", hosts)
+            .put("servers", servers)
+        // the user's DNS overrides, then node server addresses the
+        // subscriptions pin outright; the user's rows win on a collision
+        val hosts = JSONObject()
+        for (entry in options.dnsOverrides) {
+            for (domain in entry.parsedDomains()) hosts.put(domain, entry.ip)
         }
+        for ((server, address) in serverDns.hosts) {
+            if (!hosts.has(server)) hosts.put(server, address)
+        }
+        if (hosts.length() > 0) dns.put("hosts", hosts)
         return dns
     }
 
@@ -409,6 +437,15 @@ object XrayConfigBuilder {
             .put("protocol", protocolOf(node))
             .put("settings", settings)
         streamSettingsFor(node)?.let { out.put("streamSettings", it) }
+        // The subscription declares a private resolver for this server
+        // (ProxyNode.serverDns): make the outbound resolve its own server
+        // address through the built-in DNS, which carries that resolver for
+        // this name — left alone, Xray hands the name to the system resolver.
+        if (node.serverDnsHint() != null) {
+            val stream = out.optJSONObject("streamSettings") ?: JSONObject().also { out.put("streamSettings", it) }
+            val sockopt = stream.optJSONObject("sockopt") ?: JSONObject().also { stream.put("sockopt", it) }
+            sockopt.put("domainStrategy", "UseIP")
+        }
         return out
     }
 

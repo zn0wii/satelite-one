@@ -11,6 +11,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -65,6 +66,11 @@ object ConfigBuilder {
         val includeTun: Boolean = true,
         /** Mobile-simple domain→action rules (SimpleRulesStore). */
         val simpleRules: List<com.interstellar.proxy.data.SimpleRouteRule> = emptyList(),
+        /**
+         * Per-node [ProbeLane] for unified-delay measurement. Null = not
+         * emitted (mihomo / Xray configs, the raw path).
+         */
+        val probe: ProbeLane? = null,
     )
 
     /** A derived urltest group: region auto, or a custom-rule filter. */
@@ -90,10 +96,16 @@ object ConfigBuilder {
                 put("level", "info")
                 put("timestamp", true)
             }
-            putJsonObject("dns") { buildDns(options) }
-            putJsonArray("inbounds") { buildInbounds(options) }
-            putJsonArray("outbounds") { buildOutbounds(nodes, tags, options, regionGroups, customGroups) }
-            putJsonObject("route") { buildRoute(options, customGroups, resolveSimpleRules(nodes, options)) }
+            // subscription-declared resolvers of node servers, resolved before the
+            // outbounds: every hinted outbound points at one of these DNS servers
+            val serverDns = ServerDnsWire.singbox(nodes, tags)
+            putJsonObject("dns") { buildDns(options, serverDns) }
+            putJsonArray("inbounds") { buildInbounds(options, tags) }
+            putJsonArray("outbounds") { buildOutbounds(nodes, tags, options, regionGroups, customGroups, serverDns) }
+            putJsonObject("route") {
+                val laneAccounts = if (options.probe != null) tags else emptyList()
+                buildRoute(options, customGroups, resolveSimpleRules(nodes, options), laneAccounts)
+            }
             putJsonObject("experimental") {
                 putJsonObject("clash_api") {
                     put("external_controller", "127.0.0.1:${options.apiPort}")
@@ -114,7 +126,7 @@ object ConfigBuilder {
 
     // ---- inbounds ----
 
-    private fun kotlinx.serialization.json.JsonArrayBuilder.buildInbounds(options: BuildOptions) {
+    private fun kotlinx.serialization.json.JsonArrayBuilder.buildInbounds(options: BuildOptions, tags: List<String>) {
         if (options.includeTun) {
             add(
                 buildJsonObject {
@@ -151,6 +163,27 @@ object ConfigBuilder {
                 },
             )
         }
+        options.probe?.let { lane ->
+            // Loopback-only and password-protected: every account is one node.
+            add(
+                buildJsonObject {
+                    put("type", "mixed")
+                    put("tag", ProbeLane.INBOUND_TAG)
+                    put("listen", "127.0.0.1")
+                    put("listen_port", lane.port)
+                    putJsonArray("users") {
+                        tags.forEach { tag ->
+                            add(
+                                buildJsonObject {
+                                    put("username", tag)
+                                    put("password", lane.secret)
+                                },
+                            )
+                        }
+                    }
+                },
+            )
+        }
     }
 
     // ---- outbounds ----
@@ -161,6 +194,7 @@ object ConfigBuilder {
         options: BuildOptions,
         regionGroups: List<DerivedGroup>,
         customGroups: List<DerivedGroup>,
+        serverDns: ServerDnsWire.Singbox,
     ) {
         val selectorMembers = buildList {
             add(AUTO_TAG)
@@ -198,11 +232,12 @@ object ConfigBuilder {
                     stTag = "$tag-shadowtls-${i++}"
                 }
                 detourTag = stTag
-                extras.add(buildShadowTlsOutbound(node, stTag))
+                // the detour dials the same server, so it resolves it the same way
+                extras.add(buildShadowTlsOutbound(node, stTag).resolvingServerThrough(serverDns.resolverByTag[tag]))
             } else {
                 detourTag = null
             }
-            add(nodeToOutbound(node, tag, detourTag))
+            add(nodeToOutbound(node, tag, detourTag).resolvingServerThrough(serverDns.resolverByTag[tag]))
         }
         extras.forEach { add(it) }
         // fixed outbounds
@@ -462,6 +497,20 @@ object ConfigBuilder {
         }
     }
 
+    /**
+     * The subscription declares a private resolver for this node's server
+     * ([ProxyNode.serverDns]): the outbound resolves its own server address
+     * through that DNS server instead of the app's default. A per-outbound
+     * `domain_resolver` is honored ahead of the legacy `outbound: any` DNS
+     * rule below.
+     */
+    private fun JsonObject.resolvingServerThrough(resolverTag: String?): JsonObject =
+        if (resolverTag == null) {
+            this
+        } else {
+            JsonObject(toMutableMap().apply { put("domain_resolver", JsonPrimitive(resolverTag)) })
+        }
+
     private fun buildTls(obj: kotlinx.serialization.json.JsonObjectBuilder, node: ProxyNode) {
         if (!node.tls && node.reality == null) return
         obj.putJsonObject("tls") {
@@ -517,7 +566,18 @@ object ConfigBuilder {
 
     // ---- dns / route ----
 
-    private fun kotlinx.serialization.json.JsonObjectBuilder.buildDns(options: BuildOptions) {
+    private fun kotlinx.serialization.json.JsonObjectBuilder.buildDns(
+        options: BuildOptions,
+        serverDns: ServerDnsWire.Singbox,
+    ) {
+        // the hosts layer: user-injected domain→IP mappings, then node server
+        // addresses the subscriptions pin outright (a pinned server needs no
+        // resolver). The user's own rows win on a collision.
+        val hostsRows = linkedMapOf<String, String>()
+        for (entry in options.dnsOverrides) {
+            for (domain in entry.parsedDomains()) hostsRows[domain] = entry.ip
+        }
+        for ((server, address) in serverDns.pinned) hostsRows.putIfAbsent(server, address)
         putJsonArray("servers") {
             add(
                 buildJsonObject {
@@ -543,34 +603,28 @@ object ConfigBuilder {
                     if (options.mode != OutboundMode.DIRECT) put("detour", GROUP_TAG)
                 },
             )
-            // user-injected domain→IP mappings (hosts semantics)
-            if (options.dnsOverrides.isNotEmpty()) {
+            if (hostsRows.isNotEmpty()) {
                 add(
                     buildJsonObject {
                         put("tag", DNS_HOSTS_TAG)
                         put("type", "hosts")
                         putJsonObject("predefined") {
-                            for (entry in options.dnsOverrides) {
-                                for (domain in entry.parsedDomains()) {
-                                    put(domain, entry.ip)
-                                }
-                            }
+                            hostsRows.forEach { (domain, address) -> put(domain, address) }
                         }
                     },
                 )
             }
+            // one DNS server per resolver the node outbounds point at
+            serverDns.servers.forEach { add(it) }
         }
         putJsonArray("rules") {
             // injected answers win over everything else — node server
             // addresses included, so forcing a node domain is possible
-            if (options.dnsOverrides.isNotEmpty()) {
+            if (hostsRows.isNotEmpty()) {
                 add(
                     buildJsonObject {
                         putJsonArray("domain") {
-                            options.dnsOverrides
-                                .flatMap { it.parsedDomains() }
-                                .distinct()
-                                .forEach { add(it) }
+                            hostsRows.keys.forEach { add(it) }
                         }
                         put("server", DNS_HOSTS_TAG)
                     },
@@ -631,9 +685,21 @@ object ConfigBuilder {
         options: BuildOptions,
         customGroups: List<DerivedGroup>,
         simpleRules: List<Pair<String, String>>,
+        laneAccounts: List<String>,
     ) {
         putJsonArray("rules") {
             add(buildJsonObject { put("action", "sniff") })
+            // One rule per node: the lane's account for a node leaves through
+            // that node, whatever the user's rules, modes or route.final say.
+            for (tag in laneAccounts) {
+                add(
+                    buildJsonObject {
+                        putJsonArray("inbound") { add(ProbeLane.INBOUND_TAG) }
+                        putJsonArray("auth_user") { add(tag) }
+                        put("outbound", tag)
+                    },
+                )
+            }
             add(
                 buildJsonObject {
                     put("protocol", "dns")

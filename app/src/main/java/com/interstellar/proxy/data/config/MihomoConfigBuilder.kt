@@ -37,9 +37,14 @@ object MihomoConfigBuilder {
             emptyList()
         }
 
+        val serverDns = ServerDnsWire.mihomo(usable)
         val root = Yaml.map {
             put("mode", modeOf(options.mode))
             put("log-level", "info")
+            // Delay tests report the second of two requests over one connection
+            // (what FlClash and the other Clash clients show); the first
+            // request's handshakes are left out of the number.
+            put("unified-delay", true)
             put("ipv6", true)
             put("allow-lan", false)
             if (options.mixedPortEnabled) {
@@ -66,7 +71,16 @@ object MihomoConfigBuilder {
                     put("override-destination", true)
                 },
             )
-            put("dns", buildDns(options, usable))
+            put("dns", buildDns(options, usable, serverDns.policy))
+            // Top-level `hosts` — NOT `dns.hosts`, which mihomo v1.19 silently
+            // ignores: the user's DNS overrides, then node server addresses the
+            // subscriptions pin outright. The user's rows win on a collision.
+            val hosts = linkedMapOf<String, String>()
+            for (entry in options.dnsOverrides) {
+                for (domain in entry.parsedDomains()) hosts[domain] = entry.ip
+            }
+            for ((server, address) in serverDns.hosts) hosts.putIfAbsent(server, address)
+            if (hosts.isNotEmpty()) put("hosts", Yaml.map { hosts.forEach { (k, v) -> put(k, v) } })
             put("proxies", buildProxies(usable, tags))
             put("proxy-groups", buildGroups(tags, regionGroups, customGroups))
             put("rules", buildRules(nodes, options, customGroups))
@@ -82,7 +96,11 @@ object MihomoConfigBuilder {
 
     // ---- dns ----
 
-    private fun buildDns(options: ConfigBuilder.BuildOptions, nodes: List<ProxyNode>) = Yaml.map {
+    private fun buildDns(
+        options: ConfigBuilder.BuildOptions,
+        nodes: List<ProxyNode>,
+        serverPolicy: Map<String, List<String>>,
+    ) = Yaml.map {
         put("enable", true)
         put("ipv6", false)
         put("enhanced-mode", "fake-ip")
@@ -107,6 +125,13 @@ object MihomoConfigBuilder {
         // node server domains MUST resolve directly (mihomo's escape hatch for
         // the "resolve-via-proxy to reach the proxy" loop)
         put("proxy-server-nameserver", listOf("223.5.5.5", "119.29.29.29"))
+        // Nodes whose server resolves only through the resolvers their
+        // subscription declares (private airport domains) are keyed here —
+        // mihomo races a server's entries and every other hostname keeps
+        // using the lists above.
+        if (serverPolicy.isNotEmpty()) {
+            put("proxy-server-nameserver-policy", Yaml.map { serverPolicy.forEach { (k, v) -> put(k, v) } })
+        }
         // remote resolution rides the proxy (mirror of sing-box dns-remote
         // detouring the proxy group); DIRECT mode resolves everything local
         put(
@@ -119,16 +144,6 @@ object MihomoConfigBuilder {
         )
         if (options.mode == ConfigBuilder.OutboundMode.RULE && options.bypassCn) {
             put("nameserver-policy", Yaml.map { put("geosite:cn", listOf("223.5.5.5", "119.29.29.29")) })
-        }
-        if (options.dnsOverrides.isNotEmpty()) {
-            put(
-                "hosts",
-                Yaml.map {
-                    for (entry in options.dnsOverrides) {
-                        for (domain in entry.parsedDomains()) put(domain, entry.ip)
-                    }
-                },
-            )
         }
     }
 

@@ -286,6 +286,18 @@ object Settings {
             commit()
         }
 
+    /**
+     * One-shot marker: nodes stored before the clash parser read a
+     * subscription's proxy-server resolvers have been backfilled from the
+     * retained raw bodies (SubscriptionRepository.load).
+     */
+    var serverDnsBackfilled: Boolean
+        get() = properties.getProperty("serverDnsBackfilled", "false").toBoolean()
+        set(value) {
+            properties.setProperty("serverDnsBackfilled", value.toString())
+            commit()
+        }
+
     /** Route RFC1918 / ULA / link-local directly (and exclude them from TUN). */
     var bypassLanEnabled: Boolean
         get() = properties.getProperty("bypassLanEnabled", "true").toBoolean()

@@ -23,10 +23,13 @@ object ClashParser {
     fun parseClashYaml(content: String, subscriptionId: String? = null): List<ProxyNode> {
         val json = YamlToJson.convert(content) ?: return emptyList()
         val proxies = json.arr("proxies") ?: return emptyList()
-        return proxies.mapNotNull { proxyEl ->
+        val nodes = proxies.mapNotNull { proxyEl ->
             val proxy = proxyEl as? JsonObject ?: return@mapNotNull null
             runCatching { parseProxy(proxy, subscriptionId) }.getOrNull()
         }
+        // The document's own resolvers for node servers travel with every node they cover
+        val serverDns = ServerDnsDoc.extract(json) ?: return nodes
+        return serverDns.apply(nodes)
     }
 
     private fun newId() = UUID.randomUUID().toString()

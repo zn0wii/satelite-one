@@ -84,6 +84,8 @@ class ConnectionsViewModel(application: Application) : AndroidViewModel(applicat
         val iterator = store.iterator()
         while (iterator.hasNext()) {
             val c = iterator.next()
+            // the app's own latency probes ride the probe lane — never user traffic
+            if (com.interstellar.proxy.core.ProbeTraffic.isProbe(c.inbound, c.inboundType, c.rule)) continue
             list.add(
                 ActiveConnection(
                     id = c.id,
@@ -149,7 +151,8 @@ class ConnectionsViewModel(application: Application) : AndroidViewModel(applicat
             _connected.value = false
             return
         }
-        val entries = snapshot["connections"] as? JsonArray ?: JsonArray(emptyList())
+        val entries = (snapshot["connections"] as? JsonArray ?: JsonArray(emptyList()))
+            .filterNot { it is kotlinx.serialization.json.JsonObject && com.interstellar.proxy.core.ProbeTraffic.isProbe(it) }
         val now = System.currentTimeMillis()
         val list = entries.mapNotNull { entry ->
             val c = entry.jsonObject

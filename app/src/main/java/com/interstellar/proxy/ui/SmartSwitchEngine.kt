@@ -324,7 +324,8 @@ class SmartSwitchEngine(
             launch {
                 semaphore.withPermit {
                     results[idx] = runCatching {
-                        DirectPing.tcpConnect(node.server, node.port, PING_TIMEOUT_MS)
+                        // a server named by a hostname only its subscription's resolvers know is resolved through those (off the tun) before the dial
+                        DirectPing.tcpConnect(node.server, node.port, PING_TIMEOUT_MS, node.serverDns)
                             .coerceAtMost(PING_TIMEOUT_MS - 1)
                     }.getOrDefault(PING_TIMEOUT_MS)
                     done.incrementAndGet()
